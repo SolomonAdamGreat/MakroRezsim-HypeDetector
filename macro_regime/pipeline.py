@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .branches import SCORE_KEYS
 from .classify import classify
 from .features import build_features
 from .jsonutil import jsonable
@@ -19,9 +20,12 @@ DEFAULT_OUTPUT_DIR = ROOT / "output"
 
 
 def run_analysis(output_dir: Path | None = None, output_file: Path | None = None) -> dict[str, Any]:
+    from macro_calendar.analyze import analyze_events
+
     bundle = fetch_all()
     features = build_features(bundle)
-    result = classify(features)
+    calendar = analyze_events(bundle.get("events") or [], today_et())
+    result = classify(features, calendar=calendar)
     generated_at = datetime.now(ET).isoformat()
     payload: dict[str, Any] = {
         "generated_at": generated_at,
@@ -37,6 +41,8 @@ def run_analysis(output_dir: Path | None = None, output_file: Path | None = None
         "defensive_bias_pct": result.defensive_bias_pct,
         "recommended_stance": result.recommended_stance,
         "summary_hu": result.summary_hu,
+        "event_analysis": calendar,
+        "branch_scores": {key: result.branches[key] for key in SCORE_KEYS},
         "branches": result.branches,
         "signals": result.signals,
         "upcoming_events": [e.to_dict() for e in features.upcoming_events],

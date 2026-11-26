@@ -16,13 +16,14 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from hype_detector.pipeline import run_hype
 from macro_regime.pipeline import run_analysis
 
 
 def _print_branches(branches: dict) -> None:
     labels = branches.get("labels_hu") or {}
     print("Ágak (0 = nem erre, 1 = erre kell menni):")
-    for key in ("wait", "defensive_long", "short_hedge", "do_nothing"):
+    for key in ("buy_equity", "wait", "defensive_long", "short_hedge", "do_nothing"):
         label = labels.get(key, key)
         value = branches.get(key)
         if isinstance(value, (int, float)):
@@ -41,6 +42,35 @@ def _print_branches(branches: dict) -> None:
     reason = branches.get("primary_reason_hu")
     if reason:
         print(reason)
+
+
+def _print_calendar(calendar: dict) -> None:
+    if not calendar:
+        return
+    risk = calendar.get("pre_event_risk")
+    bias = calendar.get("directional_bias")
+    phase = calendar.get("phase_hu") or calendar.get("phase") or "n/a"
+    if isinstance(risk, (int, float)) and isinstance(bias, (int, float)):
+        print(f"Naptár: esemény előtti kockázat {risk:.2f}, irány {bias:+.2f}, fázis: {phase}")
+    summary = calendar.get("summary_hu")
+    if summary:
+        print(summary)
+
+
+def _run_hype_scan() -> dict[str, str]:
+    print("Hype-detektor (stocks.txt):")
+    try:
+        hype = run_hype()
+    except Exception as exc:
+        print(f"A hype-detektor nem futott le: {exc}")
+        return {}
+    for row in hype.get("scores") or []:
+        print(
+            f"  {row['symbol']:6} {row['hype_probability_1_5d']:.2f}  "
+            f"kialakuló {row['hype_forming']:.2f}  {row['status']}"
+        )
+    files = hype.get("output_files") or {}
+    return {f"hype_{key}": path for key, path in files.items()}
 
 
 def main() -> int:
@@ -75,8 +105,12 @@ def main() -> int:
     print(payload["summary_hu"])
     print()
     _print_branches(payload.get("branches") or {})
+    _print_calendar(payload.get("event_analysis") or {})
+    print()
+    hype_files = _run_hype_scan()
     print()
     files = payload.get("output_files") or {}
+    files.update(hype_files)
     print("Mentve:")
     for key, path in files.items():
         print(f"  {key}: {path}")

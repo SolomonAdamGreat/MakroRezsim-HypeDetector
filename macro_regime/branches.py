@@ -1,7 +1,8 @@
-"""Négy kereskedési ág pontszáma a már kiszámolt makro-jelekből.
+"""Öt kereskedési ág pontszáma a már kiszámolt makro-jelekből.
 
 A számok függetlenek, nem összegződnek 1-re:
 
+- ``buy_equity`` — részvényvétel: széles részvénypiac, irány long.
 - ``wait`` — kivárás: készpénz az alapállás, új iránykereskedés nincs.
 - ``defensive_long`` — defenzív / ellentétes long (energia, nemesfém, value rotáció).
 - ``short_hedge`` — short vagy hedge, ha a lefelé trend kereskedhető.
@@ -15,14 +16,17 @@ from __future__ import annotations
 
 from .models import FeatureSnapshot
 
-BRANCH_KEYS = ("wait", "defensive_long", "short_hedge", "do_nothing")
+# Döntetlennél a lista eleje nyer: előbb a tétlenség, utoljára a részvényvétel.
+BRANCH_KEYS = ("do_nothing", "wait", "defensive_long", "short_hedge", "buy_equity")
+SCORE_KEYS = ("buy_equity", "wait", "defensive_long", "short_hedge", "do_nothing")
 
 LABELS_HU = {
+    "buy_equity": "Részvényvétel most",
     "wait": "Kivárás (készpénz, nincs új irány)",
     "defensive_long": "Defenzív / ellentétes long",
     "short_hedge": "Short / hedge",
     "do_nothing": "Semmit nem csinálni",
-    "none": "Egyik alternatív ág sem",
+    "none": "Egyik ág sem",
 }
 
 SLEEVE_LABELS_HU = {
@@ -47,8 +51,9 @@ def score_branches(
     vol_phase: str,
     trade_worthiness_pct: int,
     risk_environment: str,
+    calendar: dict | None = None,
 ) -> dict:
-    """Négy 0–1 pont és a defenzív ág sleeve-bontása."""
+    """Öt 0–1 pont és a defenzív ág sleeve-bontása."""
     event_freeze = _event_freeze(features)
     chop = _chop_score(features, structure)
     credit_stress = _ramp(features.hy_oas_20d_change, 0.05, 0.50) or 0.0
@@ -95,15 +100,37 @@ def score_branches(
         ]
     )
 
+    buy_equity = _buy_equity_score(
+        features,
+        structure=structure,
+        vol_phase=vol_phase,
+        trade_worthiness_pct=trade_worthiness_pct,
+        risk_environment=risk_environment,
+        event_freeze=event_freeze,
+        credit_stress=credit_stress,
+    )
+
     if panic:
         do_nothing = max(do_nothing, 0.86)
         short_hedge = min(short_hedge, 0.30)
         defensive_long = min(defensive_long, 0.25)
         present = {k: min(v, 0.25) for k, v in present.items()}
         wait = min(max(wait, 0.58), 0.74)
+        buy_equity = min(buy_equity, 0.08)
         best_sleeve_name, best_sleeve = _best_sleeve(present)
 
+    buy_equity, wait, defensive_long, short_hedge, do_nothing = _apply_calendar(
+        buy_equity,
+        wait,
+        defensive_long,
+        short_hedge,
+        do_nothing,
+        calendar,
+        panic,
+    )
+
     scores = {
+        "buy_equity": _round_score(buy_equity),
         "wait": _round_score(wait),
         "defensive_long": _round_score(defensive_long),
         "short_hedge": _round_score(short_hedge),
@@ -120,6 +147,8 @@ def score_branches(
         "short_tradability": _round_score(tradability),
         "credit_stress": _round_score(credit_stress),
         "conflict": _round_score(conflict),
+        "calendar_pre_event_risk": None if not calendar else calendar.get("pre_event_risk"),
+        "calendar_bias": None if not calendar else calendar.get("directional_bias"),
     }
     reasons = _reasons_hu(
         features,
@@ -136,8 +165,11 @@ def score_branches(
         short_capped=short_capped,
         short_blocks=short_blocks,
         primary=primary,
+        calendar=calendar,
     )
     return {
+        "scores": {key: scores[key] for key in SCORE_KEYS},
+        "buy_equity": scores["buy_equity"],
         "wait": scores["wait"],
         "defensive_long": scores["defensive_long"],
         "short_hedge": scores["short_hedge"],
@@ -148,7 +180,7 @@ def score_branches(
         "scale_hu": (
             "0 = erre az ágra egyáltalán nem szabad menni, "
             "1 = erre kell vinni a tőkét. "
-            "A négy szám független, nem összegződik 1-re."
+            "Az öt szám független, nem összegződik 1-re."
         ),
         "labels_hu": {key: LABELS_HU[key] for key in BRANCH_KEYS},
         "sleeves": sleeve_scores,
@@ -163,6 +195,12 @@ def score_branches(
         "drivers": drivers,
         "reasons_hu": reasons,
         "primary_reason_hu": reasons["primary"],
+        "calendar_effect": {
+            "applied": bool(calendar),
+            "pre_event_risk": None if not calendar else calendar.get("pre_event_risk"),
+            "directional_bias": None if not calendar else calendar.get("directional_bias"),
+            "phase": None if not calendar else calendar.get("phase"),
+        },
     }
 
 
@@ -310,6 +348,53 @@ def _sleeve_gate(event_freeze: float, chop: float, credit_stress: float) -> floa
     return _clip(event_left) * _clip(chop_left) * _clip(credit_left)
 
 
+def _buy_equity_score(
+    features: FeatureSnapshot,
+    *,
+    structure: str,
+    vol_phase: str,
+    trade_worthiness_pct: int,
+    risk_environment: str,
+    event_freeze: float,
+    credit_stress: float,
+) -> float:
+    """Széles részvénypiac irány longja. Az olaj, az arany és a value sleeve ettől külön ág."""
+    worth = _ramp(float(trade_worthiness_pct), 40.0, 85.0) or 0.0
+    trend_up = _blend(
+        [
+            (_ramp(features.spx_trend, -0.20, 0.70), 0.55),
+            (_ramp(features.ndx_trend, -0.20, 0.70), 0.45),
+        ]
+    )
+    structure_ok = {"trend": 1.0, "mixed": 0.40, "chop": 0.12}.get(structure, 0.30)
+    vol_level = _ramp_down(features.vix, 16.0, 30.0)
+    if vol_level is None:
+        vol_level = 0.50
+    if vol_phase == "expansion" and trend_up < 0.40:
+        vol_level = min(vol_level, 0.25)
+    risk_ok = {"risk_on": 1.0, "mixed": 0.40, "risk_off": 0.10, "panic": 0.0}.get(
+        risk_environment, 0.30
+    )
+    raw = _blend(
+        [
+            (worth, 0.32),
+            (trend_up, 0.26),
+            (structure_ok, 0.14),
+            (vol_level, 0.10),
+            (risk_ok, 0.10),
+            (1.0 - credit_stress, 0.08),
+        ]
+    )
+    raw *= 1.0 - 0.45 * event_freeze
+    if trend_up < 0.25:
+        raw *= 0.55
+    if trade_worthiness_pct < 40:
+        raw = min(raw, 0.28)
+    if trade_worthiness_pct < 22:
+        raw = min(raw, 0.12)
+    return _clip(raw)
+
+
 def _wait_score(
     trade_worthiness_pct: int,
     chop: float,
@@ -351,6 +436,36 @@ def _best_sleeve(sleeves: dict[str, float]) -> tuple[str | None, float]:
     return name, sleeves[name]
 
 
+def _apply_calendar(
+    buy: float,
+    wait: float,
+    defensive: float,
+    short: float,
+    nothing: float,
+    calendar: dict | None,
+    panic: bool,
+) -> tuple[float, float, float, float, float]:
+    """Közeli veszélyes adat a vételt fogja és a kivárást emeli. A shortot csak kis mértékben tolja."""
+    if not calendar:
+        return buy, wait, defensive, short, nothing
+    pre = float(calendar.get("pre_event_risk") or 0.0)
+    bias = float(calendar.get("directional_bias") or 0.0)
+    phase = calendar.get("phase")
+    buy = _clip(buy * (1.0 - 0.50 * pre))
+    wait = _clip(wait + (1.0 - wait) * 0.45 * pre)
+    if pre >= 0.75:
+        nothing = _clip(max(nothing, 0.55 + 0.35 * pre))
+    if bias < 0:
+        short = _clip(short + 0.12 * pre * (-bias))
+    if phase == "after" and bias > 0 and not panic:
+        buy = _clip(buy + 0.20 * bias * (1.0 - pre))
+    if panic:
+        buy = min(buy, 0.08)
+        short = min(short, 0.30)
+        defensive = min(defensive, 0.25)
+    return buy, wait, defensive, short, nothing
+
+
 def _primary(scores: dict[str, float]) -> str:
     best = max(BRANCH_KEYS, key=lambda key: (scores[key], -BRANCH_KEYS.index(key)))
     if scores[best] < ACTIVE_MIN:
@@ -379,6 +494,7 @@ def _reasons_hu(
     short_capped: bool,
     short_blocks: list[str],
     primary: str,
+    calendar: dict | None = None,
 ) -> dict[str, str]:
     days = features.days_to_next_high_event
     event_hu = {"low": "alacsony", "medium": "közepes", "high": "magas"}.get(
@@ -394,6 +510,18 @@ def _reasons_hu(
         day_txt = "a naptár szerint holnap van esemény"
     else:
         day_txt = f"a következő naptári esemény {days} nap múlva"
+
+    trend_txt = _fmt_trend(features.spx_trend, features.ndx_trend)
+    buy_bits = [
+        f"SPX/NDX trend: {trend_txt}. Kereskedési alkalmasság: {trade_worthiness_pct}%.",
+        "Ez a széles részvénypiac vásárlása. Az olaj, az arany és a value rotáció a defenzív ág alatt van.",
+    ]
+    if panic:
+        buy_bits.append("Pánik rezsimben új részvényvétel nincs.")
+    elif scores["buy_equity"] >= ACTIVE_MIN:
+        buy_bits.append("A trend, a volatilitás és a kereskedési alkalmasság együtt engedi a részvényvételt.")
+    else:
+        buy_bits.append("Részvényt most nem erre a pontszámra kell venni.")
 
     wait_bits = [
         f"A szerkezet {structure}, a kereskedési alkalmasság {trade_worthiness_pct}%.",
@@ -457,10 +585,7 @@ def _reasons_hu(
         nothing_bits.append("A teljes tétlenség most nem a vezető ág.")
 
     if primary == "none":
-        primary_txt = (
-            "Egyik alternatív ág sem éri el a 0.55-öt. "
-            "Ilyenkor a meglévő trade_worthiness és trade_permission dönt az iránykereskedésről."
-        )
+        primary_txt = "Egyik ág sem éri el a 0.55-öt, új tőkét egyikre sem kell tenni."
     else:
         others = [
             f"{LABELS_HU[key]} {scores[key]:.2f}"
@@ -470,14 +595,37 @@ def _reasons_hu(
         primary_txt = f"Elsődleges ág: {LABELS_HU[primary]} ({scores[primary]:.2f})."
         if others:
             primary_txt += " Szintén magas: " + ", ".join(others) + "."
+    if calendar:
+        pre = float(calendar.get("pre_event_risk") or 0)
+        bias = float(calendar.get("directional_bias") or 0)
+        if calendar.get("phase") == "after" and bias > 0:
+            primary_txt += (
+                " A naptár szerint a legutóbbi adat a várakozás szerinti vagy jobb, "
+                "a visszapattanás a részvényvételt emeli."
+            )
+        elif pre >= 0.35:
+            primary_txt += (
+                f" A naptár esemény előtti kockázata {pre:.2f}: "
+                "a részvényvétel alacsonyabb, a kivárás magasabb. Önmagában nem short jel."
+            )
 
     return {
+        "buy_equity": " ".join(buy_bits),
         "wait": " ".join(wait_bits),
         "defensive_long": " ".join(defensive_bits),
         "short_hedge": " ".join(short_bits),
         "do_nothing": " ".join(nothing_bits),
         "primary": primary_txt,
     }
+
+
+def _fmt_trend(spx: float | None, ndx: float | None) -> str:
+    def one(value: float | None) -> str:
+        if value is None:
+            return "n/a"
+        return f"{value:.2f}"
+
+    return f"{one(spx)} / {one(ndx)}"
 
 
 def _clip(value: float) -> float:

@@ -15,6 +15,8 @@ class CalendarEvent:
     category: str
     forecast: str | None = None
     previous: str | None = None
+    actual: str | None = None
+    time_et: str | None = None
     source: str = "calendar"
 
     def to_dict(self) -> dict[str, Any]:
@@ -26,6 +28,8 @@ class CalendarEvent:
             "category": self.category,
             "forecast": self.forecast,
             "previous": self.previous,
+            "actual": self.actual,
+            "time_et": self.time_et,
             "source": self.source,
         }
 

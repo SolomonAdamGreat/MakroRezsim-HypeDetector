@@ -1,4 +1,4 @@
-"""A négy ág pontszáma: kivárás, defenzív long, short/hedge, semmit."""
+"""Az öt ág pontszáma: részvényvétel, kivárás, defenzív long, short/hedge, semmit."""
 
 from __future__ import annotations
 
@@ -36,12 +36,14 @@ def test_scores_stay_inside_zero_and_one():
     assert payload["primary"] in {*BRANCH_KEYS, "none"}
 
 
-def test_risk_on_trend_does_not_force_an_alternative_branch():
+def test_risk_on_trend_buys_equity():
     payload = _score(_base())
-    for key in BRANCH_KEYS:
+    assert payload["buy_equity"] >= 0.70
+    for key in ("wait", "defensive_long", "short_hedge", "do_nothing"):
         assert payload[key] < 0.45
-    assert payload["primary"] == "none"
-    assert classify(_base()).branches["primary"] == "none"
+    assert payload["primary"] == "buy_equity"
+    assert classify(_base()).branches["primary"] == "buy_equity"
+    assert set(payload["scores"]) == set(BRANCH_KEYS)
 
 
 def test_vol_crush_event_day_prefers_doing_nothing():
@@ -85,6 +87,7 @@ def test_vol_crush_event_day_prefers_doing_nothing():
     assert payload["sleeves"]["energy"] <= 0.10
     assert payload["sleeves"]["precious_metals"] < 0.20
     assert payload["sleeves"]["value_rotation"] >= payload["sleeves"]["energy"]
+    assert payload["buy_equity"] < 0.35
     assert payload["primary"] == "do_nothing"
     assert "wait" in payload["active"]
 
@@ -118,6 +121,7 @@ def test_confirmed_downtrend_can_be_a_short():
     payload = _score(features)
     _assert_unit_interval(payload)
     assert payload["short_hedge"] >= 0.70
+    assert payload["buy_equity"] < 0.40
     assert payload["do_nothing"] < 0.40
     assert payload["primary"] == "short_hedge"
 
@@ -153,6 +157,7 @@ def test_value_and_oil_rotation_without_an_event():
     assert payload["sleeves"]["energy"] >= 0.50
     assert payload["sleeves"]["value_rotation"] >= 0.50
     assert payload["short_hedge"] < 0.45
+    assert payload["buy_equity"] < payload["defensive_long"]
     assert payload["do_nothing"] < 0.40
     assert payload["primary"] == "defensive_long"
 
@@ -186,3 +191,4 @@ def test_panic_forces_doing_nothing():
     assert payload["do_nothing"] >= 0.86
     assert payload["short_hedge"] <= 0.30
     assert payload["defensive_long"] <= 0.25
+    assert payload["buy_equity"] <= 0.08

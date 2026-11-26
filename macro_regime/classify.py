@@ -6,7 +6,7 @@ from .branches import score_branches
 from .models import FeatureSnapshot, RegimeResult
 
 
-def classify(features: FeatureSnapshot) -> RegimeResult:
+def classify(features: FeatureSnapshot, calendar: dict | None = None) -> RegimeResult:
     vol_state, vol_phase = _volatility(features)
     structure = _structure(features)
     risk_env, risk_score = _risk_environment(features, vol_state)
@@ -69,6 +69,7 @@ def classify(features: FeatureSnapshot) -> RegimeResult:
             vol_phase=vol_phase,
             trade_worthiness_pct=trade_pct,
             risk_environment=risk_env,
+            calendar=calendar,
         ),
     )
 

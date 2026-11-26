@@ -35,6 +35,11 @@ def today_et() -> date:
     return datetime.now(ET).date()
 
 
+def fetch_calendar() -> dict[str, Any]:
+    """Csak a gazdasági naptár. A teljes piaci letöltés nélkül is lefuttatható."""
+    return _fetch_calendar()
+
+
 def fetch_all() -> dict[str, Any]:
     with ThreadPoolExecutor(max_workers=5) as pool:
         yahoo_f = pool.submit(_fetch_yahoo)
@@ -278,6 +283,7 @@ def _fetch_calendar() -> dict[str, Any]:
 
     events.extend(_fomc_events(today_et()))
     events.extend(_nfp_fallback_events(today_et(), events))
+    events.extend(_election_events(today_et()))
     events = _dedupe_events(events)
     events.sort(key=lambda e: e.date)
     return {"events": events, "warnings": warnings, "missing": missing}
@@ -314,6 +320,8 @@ def _parse_calendar(payload: Any) -> list[CalendarEvent]:
                 category=category,
                 forecast=_clean_opt(row.get("forecast")),
                 previous=_clean_opt(row.get("previous") or row.get("prev")),
+                actual=_clean_opt(row.get("actual")),
+                time_et=_clock_et(raw_date, parsed),
                 source="forexfactory",
             )
         )
@@ -335,8 +343,34 @@ def _parse_event_dt(raw: Any) -> datetime | None:
 
 def _classify_event(title: str) -> str:
     lower = title.lower()
-    if "speak" in lower:
+    if "core" in lower and "cpi" in lower:
+        return "CPI_CORE"
+    if "core" in lower and "pce" in lower:
+        return "PCE_CORE"
+    if "pce price" in lower or "pce" in lower:
+        return "PCE"
+    if "unemployment rate" in lower:
+        return "UNEMPLOYMENT"
+    if "speak" in lower or "speech" in lower:
         return "Fed"
+    if "election" in lower or "presidential" in lower:
+        return "ELECTION"
+    if "ism" in lower:
+        return "ISM"
+    if "gross domestic" in lower or lower.startswith("gdp") or " gdp" in lower:
+        return "GDP"
+    if "retail sales" in lower:
+        return "RETAIL"
+    if "adp" in lower:
+        return "ADP"
+    if "jolts" in lower:
+        return "JOLTS"
+    if "jobless" in lower or "unemployment claims" in lower:
+        return "CLAIMS"
+    if "crude oil inventories" in lower or "eia" in lower:
+        return "EIA"
+    if "ecb" in lower:
+        return "ECB"
     for pattern, category in HIGH_EVENT_PATTERNS:
         if pattern in lower:
             return category
@@ -361,6 +395,31 @@ def _fomc_events(today: date) -> list[CalendarEvent]:
                 source="fed_calendar",
             )
         )
+    return events
+
+
+ELECTION_DATES: tuple[tuple[date, str], ...] = (
+    (date(2026, 11, 3), "USA kongresszusi választás"),
+    (date(2028, 11, 7), "USA elnökválasztás"),
+    (date(2030, 11, 5), "USA kongresszusi választás"),
+)
+
+
+def _election_events(today: date) -> list[CalendarEvent]:
+    events: list[CalendarEvent] = []
+    for day, title in ELECTION_DATES:
+        delta = (day - today).days
+        if -3 <= delta <= 21:
+            events.append(
+                CalendarEvent(
+                    date=day.isoformat(),
+                    title=title,
+                    country="USD",
+                    impact="High",
+                    category="ELECTION",
+                    source="election_calendar",
+                )
+            )
     return events
 
 
@@ -392,15 +451,31 @@ def _first_friday(year: int, month: int) -> date:
 
 
 def _dedupe_events(events: list[CalendarEvent]) -> list[CalendarEvent]:
-    seen: set[tuple[str, str]] = set()
-    unique: list[CalendarEvent] = []
+    best: dict[tuple[str, str], CalendarEvent] = {}
     for event in events:
         key = (event.date, event.category)
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(event)
-    return unique
+        current = best.get(key)
+        if current is None or _event_rank(event) > _event_rank(current):
+            best[key] = event
+    return list(best.values())
+
+
+def _event_rank(event: CalendarEvent) -> int:
+    score = 0
+    if event.forecast:
+        score += 2
+    if event.actual:
+        score += 2
+    if event.source == "fed_calendar":
+        score += 1
+    return score
+
+
+def _clock_et(raw: Any, parsed: datetime) -> str | None:
+    text = str(raw or "")
+    if "T" not in text and ":" not in text:
+        return None
+    return parsed.strftime("%H:%M")
 
 
 def _clean_opt(value: Any) -> str | None:

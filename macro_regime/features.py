@@ -145,7 +145,7 @@ def classify_event_risk(
             nearest = delta if nearest is None else min(nearest, delta)
         elif nearest is None:
             nearest = 0
-        if event.category in {"CPI", "PPI", "NFP", "FOMC"}:
+        if event.category in {"CPI", "CPI_CORE", "PCE", "PCE_CORE", "PPI", "NFP", "FOMC", "UNEMPLOYMENT", "ELECTION"}:
             if -1 <= delta <= 1:
                 high = True
             elif 2 <= delta <= 3:
